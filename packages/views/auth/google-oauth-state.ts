@@ -1,5 +1,5 @@
 export interface GoogleOAuthStateMetadata {
-  platform?: "desktop";
+  platform?: "desktop" | "mobile";
   desktopNonce?: string;
   next?: string;
   cliCallback?: string;
@@ -47,7 +47,11 @@ function isStoredState(value: unknown): value is StoredGoogleOAuthState {
   if (typeof candidate.createdAt !== "number" || !Number.isFinite(candidate.createdAt)) {
     return false;
   }
-  if (candidate.platform !== undefined && candidate.platform !== "desktop") {
+  if (
+    candidate.platform !== undefined &&
+    candidate.platform !== "desktop" &&
+    candidate.platform !== "mobile"
+  ) {
     return false;
   }
   if (candidate.desktopNonce !== undefined && typeof candidate.desktopNonce !== "string") {

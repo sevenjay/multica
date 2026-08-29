@@ -16,6 +16,7 @@ const {
   mockRouter,
   mockSearchParams,
   mockLoginWithGoogle,
+  mockLoginWithOIDC,
   mockListWorkspaces,
   mockListMyInvitations,
   mockSetQueryData,
@@ -28,6 +29,7 @@ const {
     mockRouter: { push: mockPush },
     mockSearchParams: new URLSearchParams(),
     mockLoginWithGoogle: vi.fn(),
+    mockLoginWithOIDC: vi.fn(),
     mockListWorkspaces: vi.fn(),
     mockListMyInvitations: vi.fn(),
     mockSetQueryData,
@@ -88,7 +90,10 @@ vi.mock("@multica/core/auth", async () => {
   return {
     ...actual,
     useAuthStore: (selector: (s: unknown) => unknown) =>
-      selector({ loginWithGoogle: mockLoginWithGoogle }),
+      selector({
+        loginWithGoogle: mockLoginWithGoogle,
+        loginWithOIDC: mockLoginWithOIDC,
+      }),
   };
 });
 
@@ -154,6 +159,11 @@ describe("CallbackPage", () => {
     mockSearchParams.set("code", "test-code");
     seedOAuthState();
     mockLoginWithGoogle.mockResolvedValue(makeUser());
+    mockLoginWithOIDC.mockResolvedValue({
+      user: makeUser(),
+      token: "oidc-token",
+      appState: "",
+    });
     mockListWorkspaces.mockResolvedValue([]);
     mockListMyInvitations.mockResolvedValue([]);
   });
@@ -340,6 +350,167 @@ describe("CallbackPage", () => {
       expect(mockPush).toHaveBeenCalledWith(paths.onboarding());
     });
     expect(mockListMyInvitations).toHaveBeenCalled();
+  });
+
+  it("completes generic OIDC login using the app state bound to this tab", async () => {
+    const appState = createGoogleOAuthState({ next: "/invite/oidc-invite" });
+    mockSearchParams.set("state", "oidc.server-generated-state");
+    mockLoginWithOIDC.mockResolvedValue({
+      user: makeUser(),
+      token: "oidc-token",
+      appState,
+    });
+
+    render(<CallbackPage />);
+
+    await waitFor(() => {
+      expect(mockLoginWithOIDC).toHaveBeenCalledWith(
+        "test-code",
+        "oidc.server-generated-state",
+      );
+      expect(mockPush).toHaveBeenCalledWith("/invite/oidc-invite");
+    });
+    expect(mockLoginWithGoogle).not.toHaveBeenCalled();
+  });
+
+  it("rejects an OIDC app state that this tab did not create", async () => {
+    mockSearchParams.set("state", "oidc.server-generated-state");
+    mockLoginWithOIDC.mockResolvedValue({
+      user: makeUser(),
+      token: "oidc-token",
+      appState: "next:/invite/oidc-invite",
+    });
+
+    renderCallback("en");
+
+    expect(
+      await screen.findByText(/session state is missing or expired/i),
+    ).toBeInTheDocument();
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it("hands an OIDC token back to the mobile app", async () => {
+    const appState = createGoogleOAuthState({ platform: "mobile" });
+    mockSearchParams.set("state", "oidc.server-generated-state");
+    mockLoginWithOIDC.mockResolvedValue({
+      user: makeUser(),
+      token: "mobile-oidc-token",
+      appState,
+    });
+
+    const hrefSetter = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, set href(value: string) { hrefSetter(value); } },
+    });
+
+    try {
+      render(<CallbackPage />);
+
+      await waitFor(() => {
+        expect(hrefSetter).toHaveBeenCalledWith(
+          "multica://auth/callback?token=mobile-oidc-token",
+        );
+      });
+      expect(mockPush).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("includes desktopNonce in the multica:// deep link for Desktop OIDC", async () => {
+    const appState = createGoogleOAuthState({
+      platform: "desktop",
+      desktopNonce: "desktop-nonce-1",
+    });
+    mockSearchParams.set("state", "oidc.server-generated-state");
+    mockLoginWithOIDC.mockResolvedValue({
+      user: makeUser(),
+      token: "desktop-oidc-token",
+      appState,
+    });
+
+    const hrefSetter = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, set href(value: string) { hrefSetter(value); } },
+    });
+
+    try {
+      render(<CallbackPage />);
+
+      await waitFor(() => {
+        expect(hrefSetter).toHaveBeenCalledWith(
+          "multica://auth/callback?token=desktop-oidc-token&nonce=desktop-nonce-1",
+        );
+      });
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("shows CLI confirmation after OIDC and only redirects on click", async () => {
+    const appState = createGoogleOAuthState({
+      cliCallback: "http://127.0.0.1:46233/callback",
+      cliState: "cli-state-1",
+    });
+    mockSearchParams.set("state", "oidc.server-generated-state");
+    mockLoginWithOIDC.mockResolvedValue({
+      user: makeUser({ email: "oidc@example.com" }),
+      token: "cli-oidc-token",
+      appState,
+    });
+
+    const hrefSetter = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, set href(value: string) { hrefSetter(value); } },
+    });
+
+    try {
+      renderCallback("en");
+
+      expect(await screen.findByText("Authorize CLI")).toBeInTheDocument();
+      expect(screen.getByText(/oidc@example\.com/)).toBeInTheDocument();
+      expect(screen.getByTestId("cli-callback-host")).toHaveTextContent(
+        "127.0.0.1:46233",
+      );
+      expect(hrefSetter).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Authorize" }));
+
+      expect(hrefSetter).toHaveBeenCalledWith(
+        "http://127.0.0.1:46233/callback?token=cli-oidc-token&state=cli-state-1",
+      );
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("waits for the config before exchanging an OIDC code", async () => {
+    configStore.setState({ configStatus: "loading" });
+    mockSearchParams.set("state", "oidc.server-generated-state");
+
+    renderCallback("en");
+    await act(async () => {});
+    expect(mockLoginWithOIDC).not.toHaveBeenCalled();
+
+    await act(async () => {
+      configStore.setState({ configStatus: "ready" });
+    });
+    await waitFor(() => expect(mockLoginWithOIDC).toHaveBeenCalledTimes(1));
   });
 
   it("unonboarded user with pending invitations lands on /invitations", async () => {
